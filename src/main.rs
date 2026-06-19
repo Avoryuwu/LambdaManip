@@ -2,7 +2,9 @@ use core::fmt;
 use fancy_regex::Regex;
 use std::collections::HashMap;
 use std::env;
+use std::fmt::write;
 use std::fs;
+use std::isize;
 use strum_macros::FromRepr;
 
 static REGEXEXPRS: &[&str] = &[
@@ -36,20 +38,21 @@ struct Token {
     data: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 enum Stree {
-    Macro(String),                  //Macros
-    Id(String),                     //Variable id
-    Ghost(Vec<String>, Box<Stree>), //Defining ghost variables for func
-    Func(Vec<Stree>),               //Functions
-    Apply(Box<Stree>, Vec<Stree>),  //Applying parameters to function
+    Macro(String),                         //Macros
+    Id(String),                            //Variable id
+    GhostId(String, isize),                //Ghost variable id
+    Ghost(Vec<String>, Box<Stree>, isize), //Defining ghost variables for func
+    Func(Vec<Stree>),                      //Functions
+    Apply(Box<Stree>, Vec<Stree>),         //Applying parameters to function
 }
 
 impl Stree {
     fn as_box(self) -> Box<Stree> {
         Box::new(self)
     }
-    fn display(&self, indent: usize) -> String {
+    fn display(&self, indent: usize, debug: bool) -> String {
         let indents = ["  ".to_string()]
             .iter()
             .cycle()
@@ -57,7 +60,7 @@ impl Stree {
             .map(|a| a.to_string())
             .collect::<String>();
         match self {
-            Self::Ghost(strs, a) => {
+            Self::Ghost(strs, a, i) => {
                 let st = format!(
                     "${}",
                     strs.iter()
@@ -65,12 +68,16 @@ impl Stree {
                         .reduce(|a, b| format!("{}${}", a, b))
                         .unwrap()
                 );
-                format!("({}{})", st, a.display(indent))
+                if debug {
+                    format!("({}{}{})", i, st, a.display(indent, debug))
+                } else {
+                    format!("({}{})", st, a.display(indent, debug))
+                }
             }
             Self::Func(v) => {
                 let mut sts = v
                     .iter()
-                    .map(|a| a.display(indent + 1))
+                    .map(|a| a.display(indent + 1, debug))
                     .collect::<Vec<String>>();
                 if sts.len() == 1 {
                     return format!(".{}", sts[0]);
@@ -87,9 +94,16 @@ impl Stree {
             }
             Self::Macro(s) => format!("!{}", s),
             Self::Id(s) => s.to_string(),
+            Self::GhostId(s, amt) => {
+                if debug {
+                    format!("{}${}", amt, s)
+                } else {
+                    s.clone()
+                }
+            }
             Self::Apply(a, v) => {
-                let mut sts = vec![a.display(0)];
-                sts.extend(v.iter().map(|a| a.display(0)));
+                let mut sts = vec![a.display(0, debug)];
+                sts.extend(v.iter().map(|a| a.display(0, debug)));
                 let s = sts
                     .iter()
                     .map(|a| a.to_string())
@@ -102,7 +116,13 @@ impl Stree {
 }
 impl fmt::Display for Stree {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", self.display(0))
+        write!(f, "{}", self.display(0, false))
+    }
+}
+
+impl fmt::Debug for Stree {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.display(0, true))
     }
 }
 
@@ -116,8 +136,7 @@ impl VarData {
     fn display(&self) -> String {
         match self {
             VarData::Ghost(s) => s.to_string(),
-            VarData::Func(a) => a.display(0),
-            _ => "a".to_string(),
+            VarData::Func(a) => a.display(0, false),
         }
     }
 }
@@ -190,7 +209,7 @@ fn get_tokens(s: String) -> Vec<Token> {
         .collect()
 }
 
-fn get_syntax(t: Vec<Token>) -> Vec<Stree> {
+fn get_syntax(t: Vec<Token>, ghosts: HashMap<String, isize>, amt: isize) -> Vec<Stree> {
     let mut stree_vec: Vec<Stree> = vec![];
     let mut statements: Vec<Vec<Token>> = vec![];
     let mut current_statement: Vec<Token> = vec![];
@@ -220,40 +239,55 @@ fn get_syntax(t: Vec<Token>) -> Vec<Stree> {
         statements.push(current_statement);
     }
     for s in statements {
-        stree_vec.push(get_statement(s));
+        stree_vec.push(get_statement(s, ghosts.clone(), amt));
     }
     stree_vec
 }
 
-fn get_statement(s: Vec<Token>) -> Stree {
+fn get_statement(s: Vec<Token>, ghosts: HashMap<String, isize>, amt: isize) -> Stree {
     match s[0].t_type {
         Ttype::Macro => Stree::Apply(
             Stree::Macro(s[0].data.clone()).as_box(),
-            eval_statement(s[2..].to_vec()),
+            eval_statement(s[2..].to_vec(), ghosts, amt),
         ),
 
         Ttype::Id => {
+            if let Some(i) = ghosts.get(&s[0].data) {
+                if s.len() == 1 {
+                    return Stree::GhostId(s[0].data.clone(), *i);
+                }
+                return Stree::Apply(
+                    Stree::GhostId(s[0].data.clone(), *i).as_box(),
+                    eval_statement(s[2..].to_vec(), ghosts, amt),
+                );
+            }
             if s.len() == 1 {
                 return Stree::Id(s[0].data.clone());
             }
             Stree::Apply(
                 Stree::Id(s[0].data.clone()).as_box(),
-                eval_statement(s[2..].to_vec()),
+                eval_statement(s[2..].to_vec(), ghosts, amt),
             )
         }
         Ttype::Ghost => {
             let mut strs: Vec<String> = vec![];
+            let mut hash = ghosts.clone();
             let mut i = 0;
             for t in s.clone() {
                 if t.t_type != Ttype::Ghost {
                     break;
                 }
                 strs.push(t.data);
+                hash.insert(strs[i].clone(), amt);
                 i += 1;
             }
-            Stree::Ghost(strs, get_statement(s[i..].to_vec()).as_box())
+            Stree::Ghost(
+                strs,
+                get_statement(s[i..].to_vec(), hash, amt + 1).as_box(),
+                amt,
+            )
         }
-        Ttype::FuncPoint => Stree::Func(get_syntax(s[1..].to_vec())),
+        Ttype::FuncPoint => Stree::Func(get_syntax(s[1..].to_vec(), ghosts, amt)),
         Ttype::OpenBrack => {
             let mut scope = 0;
             let mut i = 0;
@@ -272,15 +306,15 @@ fn get_statement(s: Vec<Token>) -> Stree {
                 i += 1;
             }
             Stree::Apply(
-                get_statement(s[1..i].to_vec()).as_box(),
-                eval_statement(s[i + 2..s.len()].to_vec()),
+                get_statement(s[1..i].to_vec(), ghosts.clone(), amt).as_box(),
+                eval_statement(s[i + 2..s.len()].to_vec(), ghosts, amt),
             )
         }
         _ => panic!("Syntax error {:?}", s),
     }
 }
 
-fn eval_statement(tokens: Vec<Token>) -> Vec<Stree> {
+fn eval_statement(tokens: Vec<Token>, ghosts: HashMap<String, isize>, amt: isize) -> Vec<Stree> {
     let mut strees: Vec<Stree> = vec![];
     let mut exprs: Vec<Vec<Token>> = vec![];
     let mut current_expr: Vec<Token> = vec![];
@@ -308,18 +342,23 @@ fn eval_statement(tokens: Vec<Token>) -> Vec<Stree> {
     }
     exprs.push(current_expr);
     for expr in exprs {
-        strees.push(eval_expr(expr));
+        strees.push(eval_expr(expr, ghosts.clone(), amt));
     }
     strees
 }
 
-fn eval_expr(expr: Vec<Token>) -> Stree {
+fn eval_expr(expr: Vec<Token>, ghosts: HashMap<String, isize>, amt: isize) -> Stree {
     match expr[0].t_type {
-        Ttype::Id => Stree::Id(expr[0].clone().data),
+        Ttype::Id => {
+            if let Some(i) = ghosts.get(&expr[0].data) {
+                return Stree::GhostId(expr[0].clone().data, *i);
+            }
+            Stree::Id(expr[0].clone().data)
+        }
         Ttype::Macro => Stree::Macro(expr[0].clone().data),
         Ttype::OpenBrack => {
             if expr[expr.len() - 1].t_type == Ttype::CloseBrack {
-                get_statement(expr[1..expr.len() - 1].to_vec())
+                get_statement(expr[1..expr.len() - 1].to_vec(), ghosts, amt)
             } else {
                 let mut scope = 0;
                 let i = 0;
@@ -337,8 +376,8 @@ fn eval_expr(expr: Vec<Token>) -> Stree {
                     }
                 }
                 Stree::Apply(
-                    get_statement(expr[1..i].to_vec()).as_box(),
-                    eval_statement(expr[i + 1..expr.len() - 1].to_vec()),
+                    get_statement(expr[1..i].to_vec(), ghosts.clone(), amt).as_box(),
+                    eval_statement(expr[i + 1..expr.len() - 1].to_vec(), ghosts, amt),
                 )
             }
         }
@@ -346,7 +385,7 @@ fn eval_expr(expr: Vec<Token>) -> Stree {
     }
 }
 
-fn run_synt(synt: Vec<Stree>, mut vars: HashMap<String, VarData>) -> OutData {
+fn run_synt(synt: Vec<Stree>, mut vars: HashMap<(String, isize), VarData>) -> OutData {
     let mut return_data: OutData = OutData::Null();
     let mut queue = synt.clone();
     while !queue.is_empty() {
@@ -358,10 +397,10 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<String, VarData>) -> OutData {
                 Stree::Id(_) => {
                     let var =
                         &VarData::Func(reduce(replace_vars(*a, vars.clone(), false)).as_box());
-                    let v = v
-                        .iter()
-                        .map(|x| reduce(replace_vars(x.clone(), vars.clone(), false)))
-                        .collect();
+                    /*let v = v
+                    .iter()
+                    .map(|x| reduce(replace_vars(x.clone(), vars.clone(), false)))
+                    .collect();*/
                     if let &VarData::Func(_) = &var {
                         do_func(var, v, vars.clone())
                     } else {
@@ -369,15 +408,15 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<String, VarData>) -> OutData {
                     }
                 }
                 Stree::Func(_) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
-                Stree::Ghost(_, _) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
+                Stree::Ghost(_, _, _) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
                 _ => panic!("Runtime error {:?}", a),
             },
 
-            Stree::Ghost(sts, a) => {
+            Stree::Ghost(sts, a, _) => {
                 let mut new_vars = vars.clone();
                 let _ = sts
                     .iter()
-                    .map(|st| new_vars.insert(st.clone(), VarData::Ghost(st.clone())));
+                    .map(|st| new_vars.insert((st.clone(), -1), VarData::Ghost(st.clone())));
                 OutData::Return(run_synt([*a].to_vec(), new_vars).as_box())
             }
             Stree::Func(v) => OutData::Return(run_synt(v, vars.clone()).as_box()),
@@ -393,7 +432,7 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<String, VarData>) -> OutData {
                 queue = [&[*a], &queue[..]].concat();
             }
             OutData::Assign(st, a) => {
-                vars.insert(st, VarData::Func(a));
+                vars.insert((st, -1), VarData::Func(a));
             }
             OutData::Null() => {}
             OutData::Func(_) => return_data = out_data,
@@ -402,7 +441,7 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<String, VarData>) -> OutData {
     }
     return_data
 }
-fn do_macro(st: String, v: Vec<Stree>, vars: HashMap<String, VarData>) -> OutData {
+fn do_macro(st: String, v: Vec<Stree>, vars: HashMap<(String, isize), VarData>) -> OutData {
     let mut return_data: OutData = OutData::Null();
     match st.as_str() {
         "assign" => {
@@ -426,61 +465,91 @@ fn do_macro(st: String, v: Vec<Stree>, vars: HashMap<String, VarData>) -> OutDat
             let s = replace_vars(v[0].clone(), vars, false);
             return_data = OutData::Return(OutData::Func(s.as_box()).as_box());
         }
+        "debug" => {
+            println!("{:?}", reduce(replace_vars(v[0].clone(), vars, false)));
+        }
+        "debugas" => {
+            println!("{:?}", v[0].clone())
+        }
+
         _ => panic!("Not a macro"),
     }
     return_data
 }
 
-fn replace_vars(s: Stree, vars: HashMap<String, VarData>, do_once: bool) -> Stree {
+fn replace_vars(s: Stree, vars: HashMap<(String, isize), VarData>, ghost: bool) -> Stree {
     match s {
         Stree::Apply(a, b) => Stree::Apply(
-            replace_vars(*a, vars.clone(), do_once).as_box(),
+            replace_vars(*a, vars.clone(), ghost).as_box(),
             b.iter()
-                .map(|x| replace_vars(x.clone(), vars.clone(), do_once))
+                .map(|x| replace_vars(x.clone(), vars.clone(), ghost))
                 .collect(),
         ),
-        Stree::Ghost(sts, a) => {
+        Stree::Ghost(sts, a, i) => {
             let mut new_vars = vars.clone();
             sts.iter().for_each(|x| {
-                let _ = new_vars.insert(x.clone(), VarData::Func(Stree::Id(x.clone()).as_box()));
+                let _ = new_vars.insert(
+                    (x.clone(), i.into()),
+                    VarData::Func(Stree::Id(x.clone()).as_box()),
+                );
             });
-            Stree::Ghost(sts, replace_vars(*a, new_vars, do_once).as_box())
+            Stree::Ghost(sts, replace_vars(*a, new_vars, ghost).as_box(), i)
         }
         Stree::Func(a) => Stree::Func(
             a.iter()
-                .map(|x| replace_vars(x.clone(), vars.clone(), do_once))
+                .map(|x| replace_vars(x.clone(), vars.clone(), ghost))
                 .collect(),
         ),
-        Stree::Id(a) => {
-            let var = vars
-                .get(&a)
-                .unwrap_or(&VarData::Func(Stree::Id(a.clone()).as_box()))
-                .clone();
-            if let VarData::Func(b) = var {
-                if do_once {
-                    return *b;
+        Stree::Id(ref a) => {
+            if !ghost {
+                let var = vars
+                    .get(&(a.clone(), -1))
+                    .unwrap_or(&VarData::Func(Stree::Id(a.clone()).as_box()))
+                    .clone();
+                if let VarData::Func(b) = var {
+                    if let Stree::Id(c) = *b.clone()
+                        && c == *a
+                    {
+                        return *b;
+                    }
+                    return replace_vars(*b, vars, ghost);
+                } else {
+                    panic!("Invalid variable");
                 }
-                if let Stree::Id(c) = *b.clone()
-                    && c == a
-                {
-                    return *b;
-                }
-                replace_vars(*b, vars, do_once)
-            } else {
-                panic!("Invalid variable");
             }
+            s
+        }
+        Stree::GhostId(ref a, ref i) => {
+            if ghost {
+                let var = vars
+                    .get(&(a.clone(), *i))
+                    .unwrap_or(&VarData::Func(Stree::GhostId(a.clone(), *i).as_box()))
+                    .clone();
+                if let VarData::Func(b) = var {
+                    if let Stree::GhostId(c, j) = *b.clone()
+                        && c == *a
+                        && *i == j
+                    {
+                        return *b;
+                    }
+                    return replace_vars(*b, vars, ghost);
+                } else {
+                    panic!("Invalid variable");
+                }
+            }
+            s
         }
         _ => s,
     }
 }
 
-fn do_func(func: &VarData, v: Vec<Stree>, vars: HashMap<String, VarData>) -> OutData {
+fn do_func(func: &VarData, v: Vec<Stree>, vars: HashMap<(String, isize), VarData>) -> OutData {
     let mut return_data: OutData = OutData::Null();
     let v: Vec<Stree> = v
         .iter()
         .map(|a| {
             let b = reduce(replace_vars(a.clone(), vars.clone(), false).clone()).clone();
-            if let Stree::Ghost(strs, c) = b.clone()
+            if let Stree::Ghost(strs, c, i) = b.clone()
                 && let Stree::Func(w) = *c
             {
                 let mut x = vec![];
@@ -491,22 +560,22 @@ fn do_func(func: &VarData, v: Vec<Stree>, vars: HashMap<String, VarData>) -> Out
                         x.push(d.clone());
                     }
                 });
-                return Stree::Ghost(strs, Stree::Func(x).as_box());
+                return Stree::Ghost(strs, Stree::Func(x).as_box(), i);
             }
             b
         })
         .collect();
     match func {
         VarData::Func(a) => {
-            if let Stree::Ghost(sts, s) = *a.clone() {
+            if let Stree::Ghost(sts, s, j) = *a.clone() {
                 if sts.len() != v.len() {
                     panic!("Function parameters unmatched");
                 }
                 let mut new_vars = HashMap::new();
                 for i in 0..v.len() {
-                    new_vars.insert(sts[i].clone(), VarData::Func(v[i].clone().as_box()));
+                    new_vars.insert((sts[i].clone(), j), VarData::Func(v[i].clone().as_box()));
                 }
-                return_data = run_synt([replace_vars(*s, new_vars, false)].to_vec(), vars);
+                return_data = run_synt([replace_vars(*s, new_vars, true)].to_vec(), vars);
             }
         }
         _ => panic!("A ghost variable is not a function"),
@@ -517,23 +586,39 @@ fn do_func(func: &VarData, v: Vec<Stree>, vars: HashMap<String, VarData>) -> Out
 fn reduce(s: Stree) -> Stree {
     match s {
         Stree::Id(_) => s,
+        Stree::GhostId(_, _) => s,
         Stree::Macro(_) => s,
-        Stree::Ghost(strs, a) => Stree::Ghost(strs, reduce(*a).as_box()),
-        Stree::Func(v) => Stree::Func(v.iter().map(|a| reduce(a.clone()).clone()).collect()),
+        Stree::Ghost(strs, a, i) => Stree::Ghost(strs, reduce(*a).as_box(), i),
+        Stree::Func(v) => {
+            let mut x = vec![];
+            let _: Vec<Stree> = v
+                .iter()
+                .map(|a| {
+                    let b = reduce(a.clone());
+                    if let Stree::Func(mut w) = b.clone() {
+                        x.append(&mut w);
+                    } else {
+                        x.push(b.clone());
+                    }
+                    b
+                })
+                .collect();
+            Stree::Func(x)
+        }
         Stree::Apply(sta, stv) => {
-            let (a, v) = unwrap_apply(sta, stv);
-            if let Stree::Ghost(strs, b) = *a.clone() {
+            let (a, v) = unwrap_apply(sta, stv.clone());
+            if let Stree::Ghost(strs, b, j) = *a.clone() {
                 if strs.len() > v.len() {
                     let nstrs = strs[v.len()..strs.len()].to_vec();
                     let mut h = HashMap::new();
                     for i in 0..v.len() {
                         h.insert(
-                            strs[i].clone(),
+                            (strs[i].clone(), j),
                             VarData::Func(reduce(v[i].clone()).as_box()),
                         );
                     }
-                    let c = replace_vars(*b, h, false);
-                    let e = Stree::Ghost(nstrs, reduce(c).as_box());
+                    let c = replace_vars(*b, h, true);
+                    let e = Stree::Ghost(nstrs, reduce(c).as_box(), j);
                     return e;
                 } else if strs.len() < v.len() {
                     panic!("Too many parameters");
@@ -541,13 +626,11 @@ fn reduce(s: Stree) -> Stree {
                 let mut h = HashMap::new();
                 for i in 0..strs.len() {
                     h.insert(
-                        strs[i].clone(),
+                        (strs[i].clone(), j),
                         VarData::Func(reduce(v[i].clone()).as_box()),
                     );
                 }
-                println!("{:?}", h);
-                let c = replace_vars(*b, h, false);
-                return c;
+                return replace_vars(*b, h, true);
             }
             Stree::Apply(
                 reduce(*a).as_box(),
@@ -574,7 +657,7 @@ fn main() {
     for to in &t {
         //println!("{:?}: \"{}\"", to.t_type, to.data);
     }
-    let synt = get_syntax(t);
+    let synt = get_syntax(t, HashMap::new(), 0);
     for s in synt.iter() {
         //println!("{};", s);
     }

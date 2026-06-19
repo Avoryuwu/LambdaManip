@@ -1,6 +1,6 @@
 !assign = ($a$b.
   !do (!assign a b);
 );
-!assign x ($a.a);
-!assign a b;
-!print x;
+= x ($a$b.!print (a b));
+!debugas ($a.($a$b$c.a b c) z y a);
+!print =;
