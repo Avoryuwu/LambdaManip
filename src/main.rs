@@ -2,9 +2,7 @@ use core::fmt;
 use fancy_regex::Regex;
 use std::collections::HashMap;
 use std::env;
-use std::fmt::write;
 use std::fs;
-use std::isize;
 use strum_macros::FromRepr;
 
 static REGEXEXPRS: &[&str] = &[
@@ -305,6 +303,9 @@ fn get_statement(s: Vec<Token>, ghosts: HashMap<String, isize>, amt: isize) -> S
                 }
                 i += 1;
             }
+            if i >= s.len() - 1 {
+                return get_statement(s[1..i].to_vec(), ghosts.clone(), amt);
+            }
             Stree::Apply(
                 get_statement(s[1..i].to_vec(), ghosts.clone(), amt).as_box(),
                 eval_statement(s[i + 2..s.len()].to_vec(), ghosts, amt),
@@ -392,25 +393,24 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<(String, isize), VarData>) -> Ou
         let s = queue[0].clone();
         queue = queue[1..].to_vec();
         let out_data: OutData = match s.clone() {
-            Stree::Apply(a, v) => match *a {
-                Stree::Macro(st) => do_macro(st, v, vars.clone()),
-                Stree::Id(_) => {
-                    let var =
-                        &VarData::Func(reduce(replace_vars(*a, vars.clone(), false)).as_box());
-                    /*let v = v
-                    .iter()
-                    .map(|x| reduce(replace_vars(x.clone(), vars.clone(), false)))
-                    .collect();*/
-                    if let &VarData::Func(_) = &var {
-                        do_func(var, v, vars.clone())
-                    } else {
-                        panic!("aaa")
+            Stree::Apply(a, v) => {
+                let a = reduce(replace_vars(*a, vars.clone(), false));
+                match a {
+                    Stree::Macro(st) => do_macro(st, v, vars.clone()),
+                    Stree::Id(_) => {
+                        let var =
+                            &VarData::Func(reduce(replace_vars(a, vars.clone(), false)).as_box());
+                        if let &VarData::Func(_) = &var {
+                            do_func(var, v, vars.clone())
+                        } else {
+                            panic!("aaa")
+                        }
                     }
+                    Stree::Func(_) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
+                    Stree::Ghost(_, _, _) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
+                    _ => panic!("Runtime error {:?}", a),
                 }
-                Stree::Func(_) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
-                Stree::Ghost(_, _, _) => do_func(&VarData::Func(a.as_box()), v, vars.clone()),
-                _ => panic!("Runtime error {:?}", a),
-            },
+            }
 
             Stree::Ghost(sts, a, _) => {
                 let mut new_vars = vars.clone();
@@ -420,11 +420,20 @@ fn run_synt(synt: Vec<Stree>, mut vars: HashMap<(String, isize), VarData>) -> Ou
                 OutData::Return(run_synt([*a].to_vec(), new_vars).as_box())
             }
             Stree::Func(v) => OutData::Return(run_synt(v, vars.clone()).as_box()),
+            Stree::Id(st) => {
+                let var = vars
+                    .get(&(st.clone(), -1))
+                    .unwrap_or_else(|| panic!("No value assigned to {}", st));
+                if let VarData::Func(a) = var {
+                    run_synt(vec![*a.clone()], vars.clone())
+                } else {
+                    panic!("Variable \"{}\" does not have valid value", st);
+                }
+            }
             _ => panic!("Runtime error"),
         };
         match out_data {
             OutData::Return(a) => {
-                //println!("aa {:?}", a);
                 return_data = *a;
                 break;
             }
@@ -489,8 +498,12 @@ fn replace_vars(s: Stree, vars: HashMap<(String, isize), VarData>, ghost: bool) 
             let mut new_vars = vars.clone();
             sts.iter().for_each(|x| {
                 let _ = new_vars.insert(
-                    (x.clone(), i.into()),
-                    VarData::Func(Stree::Id(x.clone()).as_box()),
+                    (x.clone(), i),
+                    if !ghost {
+                        VarData::Func(Stree::Id(x.clone()).as_box())
+                    } else {
+                        VarData::Func(Stree::GhostId(x.clone(), i).as_box())
+                    },
                 );
             });
             Stree::Ghost(sts, replace_vars(*a, new_vars, ghost).as_box(), i)
@@ -583,6 +596,20 @@ fn do_func(func: &VarData, v: Vec<Stree>, vars: HashMap<(String, isize), VarData
     return_data
 }
 
+fn append_ghosts(s: Stree) -> Stree {
+    match s {
+        Stree::GhostId(st, i) => Stree::GhostId(st, i + 1),
+        Stree::Ghost(sts, a, i) => Stree::Ghost(sts, append_ghosts(*a).as_box(), i + 1),
+        Stree::Macro(_) => s,
+        Stree::Func(v) => Stree::Func(v.iter().map(|x| append_ghosts(x.clone())).collect()),
+        Stree::Apply(a, v) => Stree::Apply(
+            append_ghosts(*a.clone()).as_box(),
+            v.iter().map(|x| append_ghosts(x.clone())).collect(),
+        ),
+        Stree::Id(_) => s,
+    }
+}
+
 fn reduce(s: Stree) -> Stree {
     match s {
         Stree::Id(_) => s,
@@ -614,7 +641,7 @@ fn reduce(s: Stree) -> Stree {
                     for i in 0..v.len() {
                         h.insert(
                             (strs[i].clone(), j),
-                            VarData::Func(reduce(v[i].clone()).as_box()),
+                            VarData::Func(append_ghosts(reduce(v[i].clone())).as_box()),
                         );
                     }
                     let c = replace_vars(*b, h, true);
@@ -627,7 +654,7 @@ fn reduce(s: Stree) -> Stree {
                 for i in 0..strs.len() {
                     h.insert(
                         (strs[i].clone(), j),
-                        VarData::Func(reduce(v[i].clone()).as_box()),
+                        VarData::Func(append_ghosts(reduce(v[i].clone())).as_box()),
                     );
                 }
                 return replace_vars(*b, h, true);
