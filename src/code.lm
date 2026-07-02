@@ -1,6 +1,9 @@
 !assign = ($a$b.
   !do (!assign a b);
 );
-((= a) (= b a1));
-a;
-!print b;
+= T ($x$y.x);
+= F ($x$y.y);
+= NOT ($x$a$b.x b a);
+= AND ($a$b.a b F);
+= OR ($a$b.a T (b T F));
+!print (OR T T);
